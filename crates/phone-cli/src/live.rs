@@ -3683,7 +3683,8 @@ input[type="text"] {
 
   let info = null;
   let snapshot = null;
-  let selectedRef = null;
+  let selectedElement = null;
+  let snapshotEpoch = 0;
   let paused = false;
   let stopped = false;
   let stopInFlight = false;
@@ -3774,7 +3775,7 @@ input[type="text"] {
 
   function updateTapSelectedButton() {
     const readOnly = Boolean(info && info.readOnly);
-    btnTapSelected.disabled = stopped || readOnly || !selectedRef;
+    btnTapSelected.disabled = stopped || readOnly || !selectedElement;
   }
 
   function formatElementLabel(el) {
@@ -3838,9 +3839,13 @@ input[type="text"] {
   }
 
   function selectElement(el) {
-    selectedRef = el ? el.ref : null;
+    selectedElement = el;
+    renderSelection();
+  }
+
+  function renderSelection() {
     updateTapSelectedButton();
-    renderInspector(el);
+    renderInspector(findElementByRef(selectedElement?.ref));
     renderOverlays();
     renderElementList();
   }
@@ -3874,7 +3879,7 @@ input[type="text"] {
       }
 
       const box = document.createElement("div");
-      box.className = "el-box" + (readOnly ? " readonly" : "") + (selectedRef === el.ref ? " selected" : "");
+      box.className = "el-box" + (readOnly ? " readonly" : "") + (selectedElement?.ref === el.ref ? " selected" : "");
       box.style.left = left.toFixed(3) + "%";
       box.style.top = top.toFixed(3) + "%";
       box.style.width = width.toFixed(3) + "%";
@@ -3894,7 +3899,7 @@ input[type="text"] {
       });
       box.addEventListener("mouseleave", function () {
         hideTooltip();
-        const cur = findElementByRef(selectedRef);
+        const cur = findElementByRef(selectedElement?.ref);
         renderInspector(cur);
       });
       box.addEventListener("click", function (ev) {
@@ -3939,7 +3944,7 @@ input[type="text"] {
     const readOnly = Boolean(info && info.readOnly);
     items.forEach(function (el) {
       const row = document.createElement("div");
-      row.className = "el-row" + (selectedRef === el.ref ? " selected" : "");
+      row.className = "el-row" + (selectedElement?.ref === el.ref ? " selected" : "");
 
       const refSpan = document.createElement("span");
       refSpan.className = "el-row-ref";
@@ -4216,6 +4221,8 @@ input[type="text"] {
     if (snapshot) {
       seqText.textContent =
         "seq=" + snapshot.seq + " (" + snapshot.interactiveCount + "/" + snapshot.totalCount + ")";
+    } else {
+      seqText.textContent = "seq=-";
     }
   }
 
@@ -4257,17 +4264,37 @@ input[type="text"] {
     screenImg.src = nextUrl;
   }
 
+  function selectionMatches(previous) {
+    const current = findElementByRef(selectedElement.ref);
+    if (!previous || !current?.interactive || previous.app !== snapshot.app ||
+        !snapshot.screenWidth || !snapshot.screenHeight ||
+        previous.screenWidth !== snapshot.screenWidth || previous.screenHeight !== snapshot.screenHeight) {
+      return false;
+    }
+    // Compare with the original selection so successive one-pixel shifts cannot accumulate.
+    const fields = ["role", "class", "label", "text", "desc", "res", "value", "checked", "selected", "disabled"];
+    return selectedElement.frame?.length === 4 && current.frame?.length === 4 &&
+      fields.every(key => selectedElement[key] === current[key]) &&
+      selectedElement.frame.every((v, i) => Math.abs(v - current.frame[i]) <= 1);
+  }
+
   async function fetchSnapshot() {
+    const epoch = snapshotEpoch;
     const resp = await fetch("/snapshot.json", { headers: authHeaders(), cache: "no-store" });
     const data = await resp.json();
+    if (epoch !== snapshotEpoch) return;
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || "failed to load /snapshot.json");
     }
+    if (snapshot && data.seq < snapshot.seq) return;
+    const previous = snapshot;
     snapshot = data;
+    if (selectedElement && !selectionMatches(previous)) {
+      selectedElement = null;
+      setStatus("Selection changed. Select the element again.", true);
+    }
     updateHeaderMeta();
-    renderOverlays();
-    renderElementList();
-    renderInspector(findElementByRef(selectedRef));
+    renderSelection();
   }
 
   async function pollOnce(isInitial) {
@@ -4321,18 +4348,26 @@ input[type="text"] {
       });
       const data = await resp.json();
       if (resp.status === 409 && data && data.code === "stale_ref") {
-        if (data.screen) {
+        if (!data.screen) {
+          // A poll already in flight must not restore the rejected rows.
+          snapshotEpoch++;
+          snapshot = null;
+        } else if (!snapshot || data.screen.seq >= snapshot.seq) {
           snapshot = data.screen;
-          updateHeaderMeta();
-          renderOverlays();
-          renderElementList();
         }
-        setStatus("Screen changed (stale_ref). Overlays refreshed; retry your action.", true);
+        updateHeaderMeta();
+        selectElement(null);
+        setStatus(snapshot ? "Screen changed (stale_ref). Select the element again."
+          : "Screen changed (stale_ref). Refresh before selecting again.", true);
+        if (!snapshot && !paused && !document.hidden) pollOnce(false);
         return;
       }
       if (!resp.ok || !data.ok) {
         setStatus((data && data.error) || "Action failed (" + resp.status + ")", true);
         return;
+      }
+      if (payload.action === "type" && typeInput.value === payload.text) {
+        typeInput.value = "";
       }
       if (data.event) {
         renderActionEvent(data.event);
@@ -4409,19 +4444,27 @@ input[type="text"] {
   btnScrollDown.addEventListener("click", function () {
     sendAction({ action: "scroll", direction: "down" });
   });
-  btnType.addEventListener("click", function () {
+  btnType.addEventListener("click", async function () {
     const text = typeInput.value;
     if (!text) {
       setStatus("Enter text to type.", true);
       return;
     }
     const payload = { action: "type", text: text, submit: Boolean(typeSubmit.checked) };
-    if (typeUseRef.checked && selectedRef) {
-      payload.ref = selectedRef;
-      if (snapshot) payload.seq = snapshot.seq;
+    if (typeUseRef.checked) {
+      if (!selectedElement || !snapshot) {
+        setStatus("Select an element before typing.", true);
+        return;
+      }
+      payload.ref = selectedElement.ref;
+      payload.seq = snapshot.seq;
     }
-    sendAction(payload);
-    typeInput.value = "";
+    btnType.disabled = true;
+    try {
+      await sendAction(payload);
+    } finally {
+      btnType.disabled = stopped || Boolean(info && info.readOnly);
+    }
   });
   typeInput.addEventListener("keydown", function (ev) {
     if (ev.key === "Enter") {
@@ -4444,8 +4487,8 @@ input[type="text"] {
     }
   });
   btnTapSelected.addEventListener("click", function () {
-    if (!selectedRef || !snapshot) return;
-    sendAction({ action: "tap", ref: selectedRef, seq: snapshot.seq });
+    if (!selectedElement || !snapshot) return;
+    sendAction({ action: "tap", ref: selectedElement.ref, seq: snapshot.seq });
   });
   btnCopyScript.addEventListener("click", function () {
     if (commandLog.length === 0) {

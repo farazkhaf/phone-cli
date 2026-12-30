@@ -14832,8 +14832,7 @@ impl Drop for EnvRestoreGuard {
     }
 }
 
-#[test]
-fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
+fn live_view_html() -> String {
     use crate::live::{LiveServer, LiveServerConfig};
 
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -14850,8 +14849,15 @@ fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
         port,
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     );
+    shutdown.stop();
+    handle.join().expect("join live server");
     assert_eq!(status, 200);
-    let html = String::from_utf8(html_bytes).expect("utf8 html");
+    String::from_utf8(html_bytes).expect("utf8 html")
+}
+
+#[test]
+fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
+    let html = live_view_html();
     assert!(
         html.contains("[hidden] { display: none !important; }"),
         "embedded CSS must force [hidden] elements to display: none !important"
@@ -14876,9 +14882,33 @@ fn live_html_hides_readonly_badge_and_renders_overlay_and_stop_controls() {
         html.contains("seenEventIds.has(ev.id)"),
         "renderActionEvent must deduplicate browser events via seenEventIds"
     );
+}
 
-    shutdown.stop();
-    handle.join().expect("join live server");
+#[test]
+fn live_selection_tracks_the_selected_target_across_refreshes() {
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let html = live_view_html();
+    let mut node = std::process::Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/live_selection.cjs"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run Live View tests with Node.js 18 or newer");
+    node.stdin
+        .take()
+        .expect("node stdin")
+        .write_all(html.as_bytes())
+        .expect("send Live View HTML");
+    let output = node.wait_with_output().expect("wait for Node");
+    assert!(
+        output.status.success(),
+        "Live View selection tests failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
