@@ -1593,6 +1593,13 @@ pub struct InteractEngine<B: InteractBackend> {
     restored_unverified: bool,
 }
 
+/// Snapshot state saved before a turn whose result has not been returned to a caller.
+#[derive(Debug)]
+pub struct InteractCheckpoint {
+    seq: u64,
+    snapshot: Option<SnapshotScreen>,
+}
+
 impl<B: InteractBackend> InteractEngine<B> {
     /// Creates a new engine wrapping `backend` starting at `seq = 0`.
     #[must_use]
@@ -1654,6 +1661,27 @@ impl<B: InteractBackend> InteractEngine<B> {
             self.active_snapshot = None;
             self.restored_unverified = false;
         }
+    }
+
+    /// Saves the current snapshot state before a turn begins.
+    #[must_use]
+    pub fn checkpoint(&self) -> InteractCheckpoint {
+        InteractCheckpoint {
+            seq: self.seq,
+            snapshot: self.active_snapshot.clone(),
+        }
+    }
+
+    /// Discards an unobserved turn's snapshot state after a failed lookup.
+    ///
+    /// Restore on the engine that created the checkpoint, while handling the failed turn
+    /// it was taken for and before the next turn begins. Restore only if the failed turn
+    /// returned no snapshot and dispatched no action; the restored snapshot is rechecked
+    /// for continuity on reuse.
+    pub fn restore_checkpoint(&mut self, checkpoint: InteractCheckpoint) {
+        self.seq = checkpoint.seq;
+        self.active_snapshot = checkpoint.snapshot;
+        self.restored_unverified = self.active_snapshot.is_some();
     }
 
     /// Marks a snapshot kept from an earlier turn as unverified, as [`Self::restore_persisted`] does.
@@ -4086,6 +4114,53 @@ mod tests {
                 Err(InteractError::StaleRef(_))
             ),
             "real checked None -> Some(true) transition must still trigger StaleRef"
+        );
+    }
+
+    #[test]
+    fn restore_checkpoint_rechecks_screen_continuity_before_ref_tap() {
+        let backend = MockBackend::new(
+            Platform::Android,
+            vec![sample_el(
+                "Save",
+                None,
+                None,
+                "android.widget.Button",
+                [10, 20, 100, 40],
+            )],
+        );
+        let mut engine = InteractEngine::new(backend);
+        let snap = engine.state().expect("initial snapshot");
+        assert_eq!(snap.seq, 1);
+
+        let cp = engine.checkpoint();
+        let transient = engine.state().expect("transient snapshot");
+        assert_eq!(transient.seq, 2);
+
+        engine.restore_checkpoint(cp);
+        assert_eq!(engine.seq(), 1);
+
+        engine.backend_mut().screen.elements = vec![sample_el(
+            "Delete",
+            None,
+            None,
+            "android.widget.Button",
+            [10, 20, 100, 40],
+        )];
+        let err = engine
+            .tap(&Target::Ref {
+                r#ref: "e0".to_string(),
+                seq: Some(1),
+            })
+            .expect_err("changed screen must trigger stale_ref after restore_checkpoint");
+        assert!(matches!(err, InteractError::StaleRef(_)));
+        assert!(
+            engine
+                .backend()
+                .calls
+                .iter()
+                .all(|c| !matches!(c, Call::Tap(_))),
+            "tap must not be dispatched when restored snapshot is stale"
         );
     }
 }

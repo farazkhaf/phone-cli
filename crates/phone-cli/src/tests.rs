@@ -18304,6 +18304,75 @@ mod daemon_and_android_dex_tests {
 
     #[cfg(unix)]
     #[test]
+    fn daemon_failed_selector_preserves_last_returned_snapshot() {
+        let _env_guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let _restore = EnvRestore(vec![
+            (DAEMON_ENV, std::env::var_os(DAEMON_ENV)),
+            (LEASES_FILE_ENV, std::env::var_os(LEASES_FILE_ENV)),
+        ]);
+        std::env::remove_var(DAEMON_ENV);
+        std::env::set_var(LEASES_FILE_ENV, dir.path().join("leases.json"));
+        let socket = dir.path().join("run").join("warm.sock");
+        let sessions = dir.path().join("sessions");
+        let actions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let actions_c = Arc::clone(&actions);
+        let handle = spawn_in_process_daemon(DaemonServerConfig {
+            socket_path: socket.clone(),
+            idle_secs: 60,
+            sessions_dir: sessions.clone(),
+            opener: Some(Arc::new(move |_global: &GlobalOptions| {
+                Ok(OpenedWarmTarget {
+                    device_id: "emulator-5554".to_string(),
+                    platform: TargetPlatform::Android,
+                    endpoint_key: None,
+                    backend: BoxedWarmBackend::new(FakeWarmPhone {
+                        actions: Arc::clone(&actions_c),
+                        screen_reads: Arc::new(AtomicUsize::new(0)),
+                    }),
+                })
+            })),
+            resolver: Some(Arc::new(|_global: &GlobalOptions| {
+                Ok((TargetPlatform::Android, "emulator-5554".to_string(), None))
+            })),
+        })
+        .expect("start daemon");
+        let run_cli = |args: &[&str]| {
+            let mut full = vec![
+                "--daemon-sock".to_string(),
+                socket.to_string_lossy().into_owned(),
+            ];
+            full.extend(args.iter().map(|arg| (*arg).to_string()));
+            let parsed = parse_args(&full).expect("parse args");
+            dispatch_command(&parsed.global, &parsed.command)
+        };
+        let _ = run_cli(&["snapshot", "--json"]).expect("snapshot");
+        let key = default_session_key(false, TargetPlatform::Android, "emulator-5554");
+        let before = load_session_optional(&sessions, &key)
+            .expect("load")
+            .expect("session");
+        let failed = run_cli(&["tap", "--text", "missing"]);
+        let after = load_session_optional(&sessions, &key)
+            .expect("load")
+            .expect("session");
+        let follow_up = run_cli(&["tap", "e0", "--seq", &before.seq.to_string()]);
+        let _ = run_cli(&["daemon", "stop"]);
+        handle.wait_for_exit().expect("daemon exited");
+
+        assert_eq!(failed.expect_err("missing selector").code, "not_found");
+        assert_eq!(after.seq, before.seq, "unseen read changed persisted seq");
+        assert_eq!(
+            after.snapshot, before.snapshot,
+            "unseen read replaced snapshot"
+        );
+        follow_up.expect("previously returned ref remains usable");
+        assert_eq!(*actions.lock().expect("actions lock"), vec!["tap:240,170"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn daemon_warm_session_routing_cache_stale_ref_and_stop() {
         let _env_guard = ENV_LOCK

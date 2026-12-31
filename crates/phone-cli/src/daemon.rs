@@ -2916,24 +2916,51 @@ fn run_warm_session_actor(
             continue;
         }
 
+        let checkpoint = match &msg.op {
+            DaemonOpWire::Tap {
+                target: DaemonTargetWire::Selector { .. },
+            }
+            | DaemonOpWire::LongTap {
+                target: DaemonTargetWire::Selector { .. },
+                ..
+            }
+            | DaemonOpWire::Type {
+                target: Some(DaemonTargetWire::Selector { .. }),
+                ..
+            } => Some(session.engine.checkpoint()),
+            _ => None,
+        };
+
         // INVARIANT: each CLI command is its own turn. The screen can change between commands, so a
         // snapshot kept in memory needs the same live check as one restored from disk.
         session.engine.begin_turn();
         let response = execute_op_on_warm_session(&mut session, &msg.global, msg.op);
 
-        let persisted = PersistedSession {
-            key: session.session_key.clone(),
-            platform: session.platform,
-            device: session.device.clone(),
-            endpoint: session.endpoint_key.clone(),
-            cloud: false,
-            cloud_task_id: None,
-            seq: session.engine.seq(),
-            snapshot: session.engine.active_snapshot().cloned(),
-        };
-        let final_response = match save_session(&state.sessions_dir, &persisted) {
-            Ok(()) => response,
-            Err(save_err) => Err(save_err),
+        let discard_read = matches!(
+            &response,
+            Err(err) if matches!(
+                err.code.as_str(),
+                "not_found" | "ambiguous_match" | "unsupported" | "invalid_frame"
+            ) && err.screen.is_none() && session.engine.active_snapshot().is_some()
+        );
+        let final_response = if let (true, Some(checkpoint)) = (discard_read, checkpoint) {
+            session.engine.restore_checkpoint(checkpoint);
+            response
+        } else {
+            let persisted = PersistedSession {
+                key: session.session_key.clone(),
+                platform: session.platform,
+                device: session.device.clone(),
+                endpoint: session.endpoint_key.clone(),
+                cloud: false,
+                cloud_task_id: None,
+                seq: session.engine.seq(),
+                snapshot: session.engine.active_snapshot().cloned(),
+            };
+            match save_session(&state.sessions_dir, &persisted) {
+                Ok(()) => response,
+                Err(save_err) => Err(save_err),
+            }
         };
 
         drop(session_lock);
