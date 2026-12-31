@@ -477,7 +477,9 @@ pub fn execute_record<D: RecordDevice>(
         Platform::Ios => "ios",
     };
     let device_label = if config.sanitize {
-        sanitize_record_text(device.device_id())
+        // Device identifiers include serials, UDIDs and network endpoints that
+        // cannot be reliably recognized by the general text sanitizer.
+        "[redacted-device]".to_string()
     } else {
         device.device_id().to_string()
     };

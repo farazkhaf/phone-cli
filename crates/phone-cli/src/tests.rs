@@ -7948,8 +7948,7 @@ fn record_sanitize_scrubs_pii_secrets_ssns_and_password_fields_before_writing() 
         );
     }
 
-    assert!(outcome.manifest.device.contains("[redacted-email]"));
-    assert!(outcome.manifest.device.contains("[redacted-secret]"));
+    assert_eq!(outcome.manifest.device, "[redacted-device]");
     let step = &outcome.manifest.steps[0];
     assert!(step.app.contains("[redacted-email]"));
     assert!(step.title.contains("[redacted-email]"));
@@ -8448,6 +8447,58 @@ fn record_rejects_reused_output_directory_with_prior_artifacts_without_modifying
             std::fs::read(&art_path).expect("read prior artifact"),
             b"PRIOR_ARTIFACT"
         );
+    }
+}
+
+#[test]
+fn record_sanitize_redacts_device_identifiers() {
+    use crate::record::{execute_record, RecordRunConfig, ToolResolution};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    for (index, (platform, device_id)) in [
+        (Platform::Android, "R58M123ABCD"),
+        (Platform::Android, "192.0.2.42:5555"),
+        (Platform::Ios, "00008110-001A12345678001E"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for sanitize in [false, true] {
+            let mut device = MockRecordDevice::new(
+                platform,
+                device_id,
+                "mock",
+                vec![MockRecordFrame {
+                    screen: make_record_screen("com.example", "Example", 390, 844, vec![]),
+                    png: sample_png_bytes(1),
+                }],
+            );
+            let outcome = execute_record(
+                &mut device,
+                &RecordRunConfig {
+                    out_dir: tmp.path().join(format!("record-{index}-{sanitize}")),
+                    max_steps: 1,
+                    interval_ms: 1000,
+                    sleep_interval: Some(std::time::Duration::ZERO),
+                    duration_s: None,
+                    video: false,
+                    audio: false,
+                    audio_device: None,
+                    sanitize,
+                    script: false,
+                    ffmpeg_tool: ToolResolution::Unavailable,
+                    adb_tool: ToolResolution::Unavailable,
+                },
+            )
+            .expect("record");
+            let raw = std::fs::read_to_string(&outcome.manifest_path).expect("read steps.json");
+            if sanitize {
+                assert!(!raw.contains(device_id), "device identifier leaked");
+                assert_eq!(outcome.manifest.device, "[redacted-device]");
+            } else {
+                assert_eq!(outcome.manifest.device, device_id);
+            }
+        }
     }
 }
 
