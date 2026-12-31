@@ -2916,6 +2916,15 @@ fn run_warm_session_actor(
             continue;
         }
 
+        let restore_hybrid = session
+            .engine
+            .active_snapshot()
+            .is_some_and(snapshot_has_vision_elements);
+        session
+            .engine
+            .backend_mut()
+            .set_hybrid_vision(restore_hybrid);
+
         // INVARIANT: each CLI command is its own turn. The screen can change between commands, so a
         // snapshot kept in memory needs the same live check as one restored from disk.
         session.engine.begin_turn();
